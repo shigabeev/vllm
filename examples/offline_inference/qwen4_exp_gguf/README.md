@@ -63,3 +63,18 @@ python3 benchmark_vllm.py --replay-dir /path/to/reproduction \
 The driver verifies the three original task-manifest hashes and prints the
 unchanged grader command. The eager launch above provides a first serving
 configuration for validating the port.
+
+## Lower VRAM with CUDA graphs and prefix caching
+
+This configuration uses vLLM's layer prefetcher for the down projections and
+hyperconnection weights. It retains four request slots and a 4,096-token limit
+per request. Host transfers trade some decode throughput for lower GPU memory.
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  bash run-candidate.sh "$cache_dir/release/checkpoint" "$cache_dir/inputs" 0 18142 \
+  codex-vllm-0959:dev --no-enforce-eager --max-num-batched-tokens 256 \
+  --kv-cache-memory-bytes 2147483648 --offload-backend prefetch \
+  --offload-group-size 1 --offload-num-in-group 1 --offload-prefetch-step 1 \
+  --offload-params w2_weight attn_hyper_connection mlp_hyper_connection
+```

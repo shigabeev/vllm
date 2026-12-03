@@ -11,6 +11,7 @@ extra=("${@:6}")
 exec docker run --rm -i --name "vllm-0959-$port" --gpus "device=$gpu" \
     --shm-size=2g -p "127.0.0.1:$port:8000" \
     --env CUDA_LAUNCH_BLOCKING --env VLLM_GGUF_USE_CUDA \
+    --env PYTORCH_CUDA_ALLOC_CONF \
     -v "$checkpoint:/checkpoint:ro" -v "$inputs:/inputs:ro" \
     --entrypoint bash "$image" -se -- "${extra[@]}" <<'CONTAINER'
 trunk=/checkpoint/Qwen3.8-Flash-Next-16GB-REAP25-IQ2_XXS.gguf
