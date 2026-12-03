@@ -29,6 +29,7 @@ read-only at runtime.
 ```bash
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/flash-next-0959"
 hf download frappuccino/Qwen3.8-Flash-Next-0.959bits-GGUF \
+  --revision b9f63a9f1a9394c414a7b1d6f1db10e7a434dc2b \
   --include 'checkpoint/*.gguf' --local-dir "$cache_dir/release"
 hf download Qwen/Qwen3.8-Flash-Next \
   config.json model.safetensors.index.json tokenizer.json tokenizer_config.json chat_template.jinja \
@@ -61,8 +62,14 @@ python3 benchmark_vllm.py --replay-dir /path/to/reproduction \
 ```
 
 The driver verifies the three original task-manifest hashes and prints the
-unchanged grader command. The eager launch above provides a first serving
-configuration for validating the port.
+unchanged grader command. Run that command, then compare the results with the
+pinned release. The comparison exits with an error if any primary score falls
+below the llama.cpp result. [Release reproduction code](https://github.com/shigabeev/Qwen3.8-Flash-Next-0.959bits-GGUF/tree/b558de70839c6a64e196b25361cd38a3cb8290c1)
+
+```bash
+python3 compare_vllm.py --replay-dir /path/to/reproduction \
+  --responses /path/to/run/responses.jsonl
+```
 
 ## Lower VRAM with CUDA graphs and prefix caching
 
@@ -78,3 +85,35 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   --offload-group-size 1 --offload-num-in-group 1 --offload-prefetch-step 1 \
   --offload-params w2_weight attn_hyper_connection mlp_hyper_connection
 ```
+
+## Validation on an RTX 4090
+
+The lower-VRAM profile loaded the three pinned release files together. Its
+worker peaked at 14,950 MiB and the board at 14,973 MiB. The same checkpoint
+peaked at 14,634 MiB in the llama.cpp worker on the same card. vLLM reserved
+17,749 KV tokens and served four simultaneous contexts of about 3,500 tokens.
+
+The runtime captured piecewise and full CUDA graphs. A 3,529-token request
+reused 3,200 prefix tokens on a warm repeat. After cache pressure it reused zero
+and gave the same answer. Closing a stream released its active cache in about
+0.26 seconds. A 1,000-request fixed-workload run completed in 336 seconds.
+Worker VRAM held at 14,950 MiB and host RSS rose 36 KiB. Shutdown returned the
+card to 6 MiB.
+
+The full matched benchmark used the eager profile and the released grader.
+
+| Benchmark | llama.cpp | vLLM |
+| --- | ---: | ---: |
+| HumanEval | 144/164 | 144/164 |
+| HumanEval+ | 137/164 | 138/164 |
+| GSM8K | 156/256 | 146/256 |
+| GPQA Diamond | 47/198 | 51/198 |
+
+GSM8K remains below the release quality floor. The lower-VRAM profile matched
+all grades from the eager profile on a frozen 32-item sample. Stock vLLM and
+the rebuilt fork matched greedy outputs, token usage, finish reasons and prefix
+reuse on pinned dense Qwen3 and tiny Qwen3MoE controls.
+
+This compact adapter supports single-GPU text inference with tensor and expert
+parallel sizes of one. The serving configurations above use a 4,096-token
+limit per request.
