@@ -64,7 +64,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
     """PLE rows read on the host from the checkpoint shard files.
 
     No table is allocated. Each step, `stage_checkpoint_rows` reads the rows
-    of that step's n-gram ids from the safetensors files and copies them to
+    of that step's n-gram ids from the checkpoint files and copies them to
     fixed device buffers, which the forward reads, so CUDA graphs replay it.
     Every ETP rank stages full rows, so no ETP reduction is needed.
     """
@@ -123,6 +123,32 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._gguf_row_bytes: int | None = None
+
+    def bind_gguf_table(self, path: str, offset: int, rows: int) -> None:
+        """Bind an IQ4_NL GGUF payload without allocating the table."""
+        from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+
+        if self._bound or self._nvfp4:
+            raise ValueError("GGUF PLE requires an unbound, unquantized staging buffer")
+        block_size, block_bytes = GGML_QUANT_SIZES[GGMLQuantizationType.IQ4_NL]
+        if self.embedding_dim % block_size:
+            raise ValueError("GGUF PLE width must align to the IQ4_NL block size")
+        row_bytes = self.embedding_dim // block_size * block_bytes
+        if offset < 0 or rows < 1:
+            raise ValueError("GGUF PLE requires a valid payload offset and row count")
+        with open(path, "rb") as stream:
+            if os.fstat(stream.fileno()).st_size < offset + rows * row_bytes:
+                raise ValueError(f"GGUF PLE payload in {path} is truncated")
+            fd = os.dup(stream.fileno())
+        self._fds[path] = fd
+        self._sources["weight"] = (
+            torch.tensor([fd], device="cpu", dtype=torch.long),
+            torch.tensor([offset], device="cpu", dtype=torch.long),
+        )
+        self._shard_size = rows
+        self._gguf_row_bytes = row_bytes
+        self._bound = True
 
     def allocate_embedding_weight(
         self,
@@ -186,20 +212,39 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
 
     def stage_rows(self, num_tokens: int) -> None:
         """Read the rows of `_host_ids[:num_tokens]` and copy them to staging."""
+        if num_tokens == 0:
+            return
         ids = self._host_ids[:num_tokens].flatten()
         if not self._fds:
             for _, host, _ in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
         else:
             ids, inverse = ids.unique(return_inverse=True)
-            if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
-                raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
+            row_count = (
+                self._shard_size
+                if self._gguf_row_bytes is not None
+                else self.org_vocab_size
+            )
+            if not 0 <= ids[0] <= ids[-1] < row_count:
+                raise IndexError(f"PLE id out of range for {row_count} rows")
             shard = ids // self._shard_size
             local = ids - shard * self._shard_size
             for name, (_, host, rows) in self._planes.items():
                 out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
-                self._read_rows(name, shard, local, rows[: ids.numel()])
-                torch.index_select(rows[: ids.numel()], 0, inverse, out=out)
+                if self._gguf_row_bytes is not None:
+                    from gguf import GGMLQuantizationType
+                    from gguf.quants import dequantize
+
+                    packed = rows.view(-1)[: ids.numel() * self._gguf_row_bytes].view(
+                        -1, self._gguf_row_bytes
+                    )
+                    self._read_rows(name, shard, local, packed)
+                    values = dequantize(packed.numpy(), GGMLQuantizationType.IQ4_NL)
+                    distinct = torch.from_numpy(values).to(host.dtype).view(torch.uint8)
+                else:
+                    distinct = rows[: ids.numel()]
+                    self._read_rows(name, shard, local, distinct)
+                torch.index_select(distinct, 0, inverse, out=out)
         for staging, host, _ in self._planes.values():
             staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
 
@@ -393,23 +438,46 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if self.split_ngram_parts <= 0:
             raise ValueError("split_ngram_parts must be positive")
 
-        multipliers = self._make_layer_multipliers(
-            ngram_size=self.ngram_size,
-            unigram_vocab_size=self.unigram_vocab_size,
-            seed=int(getattr(config, "seed", 1234)),
-            ple_dense_layer_id=ple_dense_layer_id,
-        )
+        packed_gguf = getattr(config, "ple_gguf", None)
+        engram_config = get_current_vllm_config().engram_config
+        if packed_gguf is None:
+            multipliers = self._make_layer_multipliers(
+                ngram_size=self.ngram_size,
+                unigram_vocab_size=self.unigram_vocab_size,
+                seed=int(getattr(config, "seed", 1234)),
+                ple_dense_layer_id=ple_dense_layer_id,
+            )
+            sizes, offsets, total_vocab_size = self._make_vocab_layout(
+                ngram_vocab_size_base=int(config.ngram_vocab_size_base),
+                ngram_heads=self.ngram_heads,
+                ple_dense_layer_id=ple_dense_layer_id,
+            )
+        else:
+            if engram_config is None or not engram_config.disk_offload:
+                raise ValueError("Packed GGUF PLE requires engram disk_offload")
+            if ple_dense_layer_id != 0:
+                raise ValueError("The packed GGUF PLE supports one n-gram table")
+            multipliers = packed_gguf["layer_multipliers"]
+            sizes = packed_gguf["head_vocab_sizes"]
+            offsets = packed_gguf["head_offsets"]
+            total_vocab_size = packed_gguf["rows"]
+            if (
+                packed_gguf["width"] != self.head_dim
+                or len(multipliers) != self.ngram_size
+                or len(sizes) != self.ngram_heads
+                or len(offsets) != self.ngram_heads
+                or any(
+                    size < 1 or offset < 0 or offset + size > total_vocab_size
+                    for offset, size in zip(offsets, sizes)
+                )
+            ):
+                raise ValueError("Packed GGUF PLE geometry disagrees with Qwen4Exp")
         self.register_buffer(
             "layer_multipliers",
             torch.tensor(multipliers, dtype=torch.long),
             persistent=True,
         )
 
-        sizes, offsets, total_vocab_size = self._make_vocab_layout(
-            ngram_vocab_size_base=int(config.ngram_vocab_size_base),
-            ngram_heads=self.ngram_heads,
-            ple_dense_layer_id=ple_dense_layer_id,
-        )
         self.register_buffer(
             "ngram_heads_vocab_sizes",
             torch.tensor(sizes, dtype=torch.long),
@@ -423,14 +491,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         divisor = int(config.make_ngram_vocab_size_divisible_by)
         padded_vocab_size = round_up(total_vocab_size, divisor)
         embedding_prefix = f"{prefix}.ngram_embedding"
-        embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
-            quant_config,
-            embedding_prefix,
-            getattr(config, "ple_embedding_dtype", None),
+        embedding_quant_method = (
+            Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            if packed_gguf is not None
+            else Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+                quant_config,
+                embedding_prefix,
+                getattr(config, "ple_embedding_dtype", None),
+            )
         )
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
-        engram_config = get_current_vllm_config().engram_config
         embedding_cls = (
             Qwen4ExpPLEDiskOffloadEmbedding
             if engram_config is not None and engram_config.disk_offload
@@ -457,6 +528,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
         )
+        if packed_gguf is not None:
+            assert isinstance(self.ngram_embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+            self.ngram_embedding.bind_gguf_table(
+                packed_gguf["path"], packed_gguf["data_offset"], total_vocab_size
+            )
         if self.ngram_embedding.supports_prefetch:
             # The side-stream lookup outlives eager-break args, whose
             # graph-pool storage later segments may reuse.

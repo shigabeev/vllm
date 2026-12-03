@@ -3,6 +3,7 @@
 
 import logging
 import os
+import struct
 from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
@@ -1154,6 +1155,7 @@ def _make_ple_from_checkpoint(
     disk_offload: bool,
     device: str = "cpu",
     load: bool = True,
+    ple_gguf: dict | None = None,
 ) -> Qwen4ExpNGramEmbedding:
     """Build a two-head PLE embedding and load `path` through file-backed views."""
     _mock_etp_group(monkeypatch)
@@ -1180,6 +1182,7 @@ def _make_ple_from_checkpoint(
         ngram_vocab_size_base=8,
         make_ngram_vocab_size_divisible_by=1,
         ple_embedding_dtype={"nvfp4": "nvfp4", "fp8": "float8_e4m3fn"}.get(fmt),
+        ple_gguf=ple_gguf,
     )
     with torch.device(device):
         module = Qwen4ExpNGramEmbedding(
@@ -1200,6 +1203,57 @@ def _make_ple_from_checkpoint(
         embedding = module.ngram_embedding
         embedding.quant_method.process_weights_after_loading(embedding)
     return module
+
+
+def test_disk_offload_gathers_packed_gguf_rows(monkeypatch, tmp_path) -> None:
+    """Keep the zero head and recover quantized rows in lookup order."""
+    pytest.importorskip("gguf")
+    path = tmp_path / "table.gguf"
+    header = b"fixture"
+    # One IQ4_NL block per row: FP16 scale and 16 bytes of codebook indices.
+    path.write_bytes(
+        header
+        + bytes(18)
+        + struct.pack("<e", 1.0)
+        + bytes([0x80]) * 16
+        + struct.pack("<e", 0.5)
+        + bytes([0xF1]) * 16
+    )
+    packed = {
+        "path": str(path),
+        "data_offset": len(header),
+        "rows": 3,
+        "width": 32,
+        "head_offsets": [0, 1],
+        "head_vocab_sizes": [1, 2],
+        "layer_multipliers": [3, 5],
+    }
+    with pytest.raises(ValueError, match="requires engram disk_offload"):
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=False, load=False, ple_gguf=packed
+        )
+    module = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, load=False, ple_gguf=packed
+    )
+    assert module.ngram_heads_offsets.tolist() == [0, 1]
+    assert module.ngram_heads_vocab_sizes.tolist() == [1, 2]
+    assert module.layer_multipliers.tolist() == [3, 5]
+    embedding = module.ngram_embedding
+    assert isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+    assert embedding.weight.numel() == 0
+    embedding.quant_method.process_weights_after_loading(embedding)
+    ids = torch.tensor([[0, 2], [0, 1], [0, 2]])
+    embedding.copy_ids_to_host(ids)
+    embedding.stage_rows(3)
+
+    table = torch.tensor(
+        [[0] * 32, [-127] * 16 + [1] * 16, [-52] * 16 + [56.5] * 16],
+        dtype=torch.bfloat16,
+    )
+    assert torch.equal(embedding.staged_rows(3), table[ids].flatten(1))
+    embedding.copy_ids_to_host(torch.tensor([[0, 3]]))
+    with pytest.raises(IndexError, match="out of range for 3 rows"):
+        embedding.stage_rows(1)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="disk offload is CUDA-only")
