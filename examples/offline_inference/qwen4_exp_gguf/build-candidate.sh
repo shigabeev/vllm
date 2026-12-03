@@ -7,11 +7,7 @@ if (( $# > 2 )); then
 fi
 
 example="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-checkout="${1:-}"
-if [[ -z "$checkout" ]]; then
-    checkout="$(git -C "$example" rev-parse --show-toplevel 2>/dev/null)" \
-        || checkout="$example/../vllm"
-fi
+checkout="${1:-$example/../../..}"
 image="${2:-codex-vllm-0959:dev}"
 ple="$checkout/vllm/models/qwen4_exp/nvidia/ngram_embedding.py"
 

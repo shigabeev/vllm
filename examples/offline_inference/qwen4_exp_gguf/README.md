@@ -57,8 +57,10 @@ with prefix caching disabled and record the image digest with the run.
 bash run-candidate.sh "$cache_dir/release/checkpoint" "$cache_dir/inputs" 0 18142 \
   codex-vllm-0959:dev --max-num-batched-tokens 512 \
   --kv-cache-memory-bytes 2147483648 --no-enable-prefix-caching
+image_id="$(docker image inspect --format '{{.Id}}' codex-vllm-0959:dev)"
 python3 benchmark_vllm.py --replay-dir /path/to/reproduction \
-  --model candidate --port 18142 --output /path/to/run/responses.jsonl
+  --model candidate --port 18142 --output /path/to/run/responses.jsonl \
+  --runtime-id "$image_id|eager|batch512|kv2GiB|prefix-disabled"
 ```
 
 The driver verifies the three original task-manifest hashes and prints the
@@ -121,6 +123,33 @@ on 32 frozen prompts, with 27 identical response texts. Stock vLLM and the rebui
 fork matched greedy outputs, token usage, finish reasons and prefix reuse on
 pinned dense Qwen3 and tiny Qwen3MoE controls.
 
-This compact adapter supports single-GPU text inference with tensor and expert
-parallel sizes of one. The serving configurations above use a 4,096-token
-limit per request.
+## 8K single-request comparison
+
+Use the lower-VRAM command above with these additional flags for the tested
+8,192-token configuration.
+
+```text
+--max-model-len 8192 --max-num-seqs 1 --no-enable-prefix-caching
+```
+
+Both engines used the same three GGUF files on one RTX 4090. Each received the
+same prompt token IDs and generated 64 greedy tokens. Each input length had one
+timed trial after warmup, with prefix reuse disabled. Both engines returned the
+same completion text for each prompt.
+
+| Input tokens | Runtime | Prefill tok/s | Decode tok/s | Request wall time |
+| ---: | --- | ---: | ---: | ---: |
+| 4,089 | llama.cpp b12359 | 1,175 | 22.66 | 6.26 s |
+| 4,089 | vLLM 0.34.0 fork | 453 | 5.16 | 21.24 s |
+| 7,673 | llama.cpp b12359 | 1,216 | 22.62 | 9.10 s |
+| 7,673 | vLLM 0.34.0 fork | 431 | 4.26 | 32.58 s |
+
+Worker VRAM peaked at 14,092 MiB for llama.cpp and 15,356 MiB for vLLM.
+vLLM used 14,830 MiB during the timed requests. The vLLM profile used CUDA
+graphs, weight prefetch, 2 GiB of KV memory and 256 batch tokens. llama.cpp
+used flash attention, FP16 KV, a 1,024-token batch and 512-token microbatch.
+Phase rates come from each engine's timing counters. Request wall time uses
+one shared client measurement method.
+
+Validation covers 4K and 8K single-GPU text inference on the RTX 4090 (SM89),
+with pipeline, tensor, and expert parallel sizes of one.
