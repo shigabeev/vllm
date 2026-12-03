@@ -1,4 +1,4 @@
-# Build the Flash-Next GGUF vLLM prototype
+# Run Flash-Next GGUF on vLLM
 
 Use the vLLM fork that contains this example. The container targets Linux
 x86-64 with CUDA 13.0. Building requires Git and Docker. Serving requires an
@@ -89,30 +89,37 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 ## Validation on an RTX 4090
 
 The lower-VRAM profile loaded the three pinned release files together. Its
-worker peaked at 14,950 MiB and the board at 14,973 MiB. The same checkpoint
-peaked at 14,634 MiB in the llama.cpp worker on the same card. vLLM reserved
-17,749 KV tokens and served four simultaneous contexts of about 3,500 tokens.
+worker peaked at 15,356 MiB during startup. The same checkpoint peaked at
+14,634 MiB in the llama.cpp worker on the same card. vLLM reserved 17,749 KV
+tokens and served four simultaneous prompts of about 3,500 tokens, each with a
+32-token completion and zero preemptions. The worker used 15,048 MiB during that
+check.
 
-The runtime captured piecewise and full CUDA graphs. A 3,529-token request
+The runtime captured piecewise and full CUDA graphs. A 3,530-token request
 reused 3,200 prefix tokens on a warm repeat. After cache pressure it reused zero
 and gave the same answer. Closing a stream released its active cache in about
-0.26 seconds. A 1,000-request fixed-workload run completed in 336 seconds.
-Worker VRAM held at 14,950 MiB and host RSS rose 36 KiB. Shutdown returned the
-card to 6 MiB.
+0.26 seconds. The worker held at 15,048 MiB through 880 independently sampled
+requests, with a 52 KiB rise in host RSS. A separate GPU job ended isolated
+sampling. In a separate 51-minute eager run, worker VRAM stayed within 2 MiB
+after warmup.
 
 The full matched benchmark used the eager profile and the released grader.
 
 | Benchmark | llama.cpp | vLLM |
 | --- | ---: | ---: |
 | HumanEval | 144/164 | 144/164 |
-| HumanEval+ | 137/164 | 138/164 |
-| GSM8K | 156/256 | 146/256 |
-| GPQA Diamond | 47/198 | 51/198 |
+| HumanEval+ | 137/164 | 137/164 |
+| GSM8K | 156/256 | 157/256 |
+| GPQA Diamond | 47/198 | 50/198 |
 
-GSM8K remains below the release quality floor. The lower-VRAM profile matched
-all grades from the eager profile on a frozen 32-item sample. Stock vLLM and
-the rebuilt fork matched greedy outputs, token usage, finish reasons and prefix
-reuse on pinned dense Qwen3 and tiny Qwen3MoE controls.
+Keeping the checkpoint's FP32 router weights and logits brought GSM8K from
+146/256 in the first vLLM build to 157/256. The new build matched or exceeded
+all four full scores. On the frozen outside-screen subset, HumanEval+ scored
+118/140 against 119/140. GSM8K and GPQA each scored one item above their subset
+reference. The lower-VRAM profile matched every per-item grade from eager mode
+on 32 frozen prompts, with 27 identical response texts. Stock vLLM and the rebuilt
+fork matched greedy outputs, token usage, finish reasons and prefix reuse on
+pinned dense Qwen3 and tiny Qwen3MoE controls.
 
 This compact adapter supports single-GPU text inference with tensor and expert
 parallel sizes of one. The serving configurations above use a 4,096-token
